@@ -99,6 +99,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     reshape_kv_cache_tensors_for_sparse_kv_offload,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import align_memory
+from vllm_ascend.kvtc.kvtc_config import uses_kvtc
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
 from vllm_ascend.utils import (
@@ -922,6 +923,7 @@ def _allocate_kv_cache(
         Raw cache tensors or K/V tensor pairs, indexed by layer name.
     """
     vllm_config = get_current_vllm_config()
+    use_kvtc = uses_kvtc(vllm_config)
     # init kv cache tensors
     kv_cache_raw_tensors: dict[str, Any] = {}
     # prefill disaggregation need the addr of cache tensor be aligned with 2M
@@ -1137,6 +1139,8 @@ def _allocate_kv_cache(
                 if (
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
+                    # KVTC operators gather/restore directly in contiguous K/V.
+                    and not use_kvtc
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
                     and not tree_spec_enabled(vllm_config)
                 ):
@@ -1144,8 +1148,7 @@ def _allocate_kv_cache(
                     continue
                 if layer_spec.page_size_bytes != layer_spec.real_page_size_bytes:
                     raise ValueError(
-                        f"Sparse Attention backend for {layer_name} requires "
-                        "unpadded FullAttention pages for contiguous K/V cache."
+                        f"Contiguous K/V allocation for {layer_name} requires unpadded FullAttention pages."
                     )
                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
                 if enable_fa_quant(vllm_config):
@@ -1368,6 +1371,8 @@ def create_kv_cache_runtime_views(
     kernel_block_sizes: Sequence[int],
     shared_layers: Mapping[str, str],
     layout: KVCacheLayout = KVCacheLayout.LBNHC,
+    *,
+    contiguous_kv: bool = False,
 ) -> dict[str, Any]:
     """Delegate component views to backends using the descriptor placements."""
     placements = {
@@ -1405,7 +1410,7 @@ def create_kv_cache_runtime_views(
                     layout=layout,
                     kernel_block_size=kernel_block_size,
                 )
-                uses_contiguous = _uses_contiguous_cache_components(backend, layer_spec)
+                uses_contiguous = contiguous_kv or _uses_contiguous_cache_components(backend, layer_spec)
             elif isinstance(layer_spec, MambaSpec):
                 # Upstream Mamba/GDN backends do not implement Ascend's hook;
                 # their multi-state shapes and dtypes live directly on MambaSpec.
@@ -1511,6 +1516,7 @@ def unified_allocate_kv_cache(
     *,
     attn_groups: Sequence[AttentionGroup],
     shared_layers: Mapping[str, str],
+    contiguous_kv: bool = False,
 ) -> dict[str, Any]:
     """Materialize the shared pool described by upstream byte placements.
 
@@ -1547,6 +1553,7 @@ def unified_allocate_kv_cache(
         kernel_block_sizes,
         shared_layers,
         layout,
+        contiguous_kv=contiguous_kv,
     )
     if vllm_version_is("0.36.0"):
         # v0.36.0 predates KVCacheMemory/KVCacheViews: the runner binds the
@@ -1652,6 +1659,7 @@ def allocate_kv_cache_main(
             kernel_block_sizes,
             attn_groups=attn_groups,
             shared_layers=shared_layers,
+            contiguous_kv=uses_kvtc(vllm_config),
         )
 
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
